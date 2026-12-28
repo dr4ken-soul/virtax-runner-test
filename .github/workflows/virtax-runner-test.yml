@@ -159,7 +159,8 @@ jobs:
           sudo ufw status || true
           ss -tlnp | head -30 || true
           for i in $(seq 1 30); do
-            if curl -fsS --max-time 3 "http://${PADDR}"; then echo; echo "curl ok on try $i"; break; fi
+            if curl -fsS --max-time 3 "http://${PADDR}"; then echo; echo "host curl ok on try $i"; break; fi
+            if vx machine exec "$M" -- wget -qO- -T 3 "http://${PADDR}/"; then echo "machine wget to public port ok on try $i"; break; fi
             echo "try $i not ready, waiting"
             sleep 2
             if [ "$i" = 30 ]; then echo "port never answered"; ss -tlnp || true; vx port get "$PORT"; exit 1; fi
