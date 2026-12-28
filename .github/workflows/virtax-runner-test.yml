@@ -142,6 +142,9 @@ jobs:
           vx machine exec "$M" -- hostname
           vx machine exec "$M" -- uname -a
           echo "hello from web-1" | vx machine fs write "$M" /index.html
+          sudo iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT || true
+          sudo iptables -I DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true
+          sudo iptables -S DOCKER-USER || true
           PORT=$(vx port allocate ports tcp --to "${M}:eth0:8080" --name web --json | jq -r .id)
           vx port get "$PORT"
           PADDR=$(vx port get "$PORT" --json | jq -r '"\(.address):\(.port)"')
