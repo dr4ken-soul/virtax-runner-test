@@ -145,8 +145,13 @@ jobs:
           PORT=$(vx port allocate ports tcp --to "${M}:eth0:8080" --name web --json | jq -r .id)
           vx port get "$PORT"
           PADDR=$(vx port get "$PORT" --json | jq -r '"\(.address):\(.port)"')
-          curl -fsS "http://${PADDR}"
-          echo
+          ss -tlnp | head -30 || true
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 "http://${PADDR}"; then echo; echo "curl ok on try $i"; break; fi
+            echo "try $i not ready, waiting"
+            sleep 2
+            if [ "$i" = 30 ]; then echo "port never answered"; ss -tlnp || true; vx port get "$PORT"; exit 1; fi
+          done
           vx machine list || true
           df -h
 
