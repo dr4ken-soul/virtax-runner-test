@@ -148,6 +148,15 @@ jobs:
           PORT=$(vx port allocate ports tcp --to "${M}:eth0:8080" --name web --json | jq -r .id)
           vx port get "$PORT"
           PADDR=$(vx port get "$PORT" --json | jq -r '"\(.address):\(.port)"')
+          vx machine exec "$M" -- wget -qO- http://127.0.0.1:8080/ || true
+          vx machine exec "$M" -- netstat -tlnp || true
+          curl -fsS --max-time 3 http://10.64.0.2:8080/ || true
+          sudo ip netns list || true
+          for ns in $(sudo ip netns list | awk '{print $1}'); do echo "netns $ns"; sudo ip netns exec "$ns" ss -tlnp || true; done
+          sudo iptables -t nat -S || true
+          sudo iptables -S FORWARD || true
+          sudo nft list ruleset 2>/dev/null | head -80 || true
+          sudo ufw status || true
           ss -tlnp | head -30 || true
           for i in $(seq 1 30); do
             if curl -fsS --max-time 3 "http://${PADDR}"; then echo; echo "curl ok on try $i"; break; fi
