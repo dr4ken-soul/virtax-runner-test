@@ -1,0 +1,162 @@
+name: virtax runner test
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  virtax-single-node:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Runner facts before cleanup
+        run: |
+          set -x
+          uname -a
+          uname -r
+          cat /etc/os-release
+          ldd --version | head -n 1
+          ls -l /dev/kvm || true
+          grep -o -m1 -E 'vmx|svm' /proc/cpuinfo || true
+          free -h
+          df -h
+          ip -br -4 addr
+          ip route get 1.1.1.1 || true
+          id
+          sudo -n true && echo sudo-ok
+          systemctl --version | head -n 1
+          sudo ss -tulnp | grep -E ':(22|80|443|7400|7480)\b' || true
+
+      - name: Free disk space
+        run: |
+          set -x
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup || true
+          sudo docker image prune --all --force || true
+          sudo apt-get clean || true
+          df -h
+          df -BG --output=avail / | tail -n 1
+
+      - name: Enable KVM access and SSH to this runner
+        run: |
+          set -eux
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger --name-match=kvm || true
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          sudo systemctl enable --now ssh || sudo service ssh start
+          CARD=$(ip route get 1.1.1.1 | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") print $(i + 1)}')
+          ADDR=$(ip route get 1.1.1.1 | awk '{for (i = 1; i <= NF; i++) if ($i == "src") print $(i + 1)}')
+          echo "CARD=$CARD" >> "$GITHUB_ENV"
+          echo "ADDR=$ADDR" >> "$GITHUB_ENV"
+          printf 'Host localhost %s\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n' "$ADDR" >> ~/.ssh/config
+          ssh -o BatchMode=yes "$(whoami)@localhost" 'sudo -n true && echo ssh-localhost-sudo-ok'
+          ssh -o BatchMode=yes "$(whoami)@$ADDR" 'sudo -n true && echo ssh-card-sudo-ok'
+
+      - name: Download virtax-install with checksum check
+        run: |
+          set -eux
+          mkdir -p ~/virtax-one
+          cd ~/virtax-one
+          curl -fsSLO https://storage.googleapis.com/virtax-releases/latest/virtax-install-linux-x86_64
+          curl -fsSLO https://storage.googleapis.com/virtax-releases/latest/SHA256SUMS
+          grep ' virtax-install-linux-x86_64$' SHA256SUMS | sha256sum -c
+          chmod +x virtax-install-linux-x86_64
+          mv virtax-install-linux-x86_64 virtax-install
+          ./virtax-install --help || ./virtax-install help || true
+
+      - name: Write single node cluster.toml for this runner
+        run: |
+          set -eux
+          cd ~/virtax-one
+          ./virtax-install init --example single-node
+          echo '--- starter cluster.toml ---'
+          cat cluster.toml
+          python3 - <<'PY'
+          import os, re
+          addr = os.environ["ADDR"]
+          card = os.environ["CARD"]
+          user = os.environ.get("USER", "runner")
+          text = open("cluster.toml").read()
+          text = re.sub(r'(?m)^(\s*ssh\s*=\s*)".*"', rf'\g<1>"{user}@{addr}"', text, count=1)
+          text = re.sub(r'(?m)^(\s*at\s*=\s*)".*"', rf'\g<1>"{addr}"', text, count=1)
+          text = re.sub(r'(?m)^(\s*blocks\s*=\s*)\[.*\]', rf'\g<1>["{addr}/32"]', text)
+          text = re.sub(r'(?m)^(\s*addresses\s*=\s*)\[.*\]', rf'\g<1>["{addr}"]', text, count=1)
+          text = re.sub(r'(?m)^(\s*outside\s*=\s*)".*"', rf'\g<1>"{card}"', text, count=1)
+          text = re.sub(r'(?m)^(\s*size\s*=\s*)".*"', r'\g<1>"8GiB"', text, count=1)
+          open("cluster.toml", "w").write(text)
+          PY
+          echo '--- adapted cluster.toml ---'
+          cat cluster.toml
+          df -h
+
+      - name: Dry run
+        run: |
+          set -eux
+          cd ~/virtax-one
+          ./virtax-install up cluster.toml --dry-run
+
+      - name: Install virtax single node
+        run: |
+          set -eux
+          cd ~/virtax-one
+          ./virtax-install up cluster.toml
+          df -h
+          free -h
+
+      - name: Install vx and check the cluster
+        run: |
+          set -eux
+          curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          export VIRTAX_API="$ADDR"
+          VIRTAX_API_KEY="$(cat ~/virtax-one/.virtax-state/api-key)"
+          echo "::add-mask::$VIRTAX_API_KEY"
+          export VIRTAX_API_KEY
+          vx node list
+          vx cluster pool || true
+          vx range list
+
+      - name: Boot a busybox machine and run commands in it
+        run: |
+          set -eux
+          export PATH="$HOME/.local/bin:$PATH"
+          export VIRTAX_API="$ADDR"
+          VIRTAX_API_KEY="$(cat ~/virtax-one/.virtax-state/api-key)"
+          echo "::add-mask::$VIRTAX_API_KEY"
+          export VIRTAX_API_KEY
+          NET=$(vx network create --name web --json | jq -r .id)
+          BOOT=$(vx disk from-image docker.io/library/busybox:1.37 --name web-boot --json | jq -r .id)
+          vx disk wait "$BOOT"
+          M=$(vx machine create "$BOOT" --name web-1 --net "eth0=$NET" --json -- httpd -f -p 8080 | jq -r .id)
+          vx machine wait "$M" running
+          vx machine get "$M"
+          vx machine exec "$M" -- hostname
+          vx machine exec "$M" -- uname -a
+          echo "hello from web-1" | vx machine fs write "$M" /index.html
+          PORT=$(vx port allocate ports tcp --to "${M}:eth0:8080" --name web --json | jq -r .id)
+          vx port get "$PORT"
+          PADDR=$(vx port get "$PORT" --json | jq -r '"\(.address):\(.port)"')
+          curl -fsS "http://${PADDR}"
+          echo
+          vx machine list || true
+          df -h
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          set -x
+          df -h || true
+          free -h || true
+          ip -br -4 addr || true
+          sudo systemctl status 'virtax-*' --no-pager || true
+          sudo journalctl -u 'virtax-*' --no-pager -n 300 || true
+          ls -la ~/virtax-one || true
